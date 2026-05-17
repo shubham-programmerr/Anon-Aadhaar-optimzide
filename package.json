@@ -38,7 +38,9 @@
   },
   "homepage": "https://github.com/privacy-scaling-explorations/anon-aadhaar#readme",
   "devDependencies": {
-    "husky": "^8.0.0"
+    "husky": "^8.0.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
   },
   "keywords": [
     "ethereum",

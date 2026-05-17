@@ -1,13 +1,38 @@
-dist
-build
-node_modules
-yarn-error.log
-.hiden
-meta
-artifacts
-.vscode
-.yarn-integrity
-.DS_Store
-sha256-var-circom
-artifacts/
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+cache/
+.turbo/
+
+# Zero-Knowledge / Circom build artifacts (huge files)
+*.zkey
+*.zkey.1
+*.wtns
+*.r1cs
+*.wasm
+!packages/**/src/**/*.wasm
+
+# Package archives (generated locally)
+*.tgz
+
+# Environment variables & Local logs
 .env
+.env.local
+*.log
+
+# Operating System files
+.DS_Store
+Thumbs.db
+
+# Yarn/Node
+.yarn/install-state.gz
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo

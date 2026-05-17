@@ -1,156 +1,96 @@
-/* eslint-disable @typescript-eslint/no-non-null-assertion */
 import {
   AnonAadhaarArgs,
   AnonAadhaarProof,
   ArtifactsOrigin,
   ProverState,
 } from './types'
-import { Groth16Proof, PublicSignals, ZKArtifact, groth16 } from 'snarkjs'
-import { storageService as defaultStorageService } from './storage'
-import { handleError, retrieveFileExtension, searchZkeyChunks } from './utils'
+import * as snarkjs from 'snarkjs'
+import { Groth16Proof, PublicSignals } from 'snarkjs'
+import localforage from 'localforage'
+
+// ── IndexedDB artifact cache ────────────────────────────────────────────────
+// Caches the WASM (~10 MB) and ZKey (~612 MB) in IndexedDB after first fetch.
+// Subsequent logins load from local storage — skipping the S3 download.
+const artifactCache = localforage.createInstance({
+  name: 'anon-aadhaar-artifacts',
+})
+
+async function fetchWithCache(
+  url: string,
+  cacheKey: string
+): Promise<Uint8Array> {
+  // 1. Try IndexedDB cache first
+  const cached = await artifactCache.getItem<Uint8Array>(cacheKey)
+  if (cached) {
+    console.log(
+      `💾 [Cache HIT] Loaded ${cacheKey} from IndexedDB (${(
+        cached.byteLength /
+        1024 /
+        1024
+      ).toFixed(1)} MB)`
+    )
+    return cached
+  }
+
+  // 2. Not cached — fetch from network
+  console.log(`🌍 [Cache MISS] Fetching ${cacheKey} from network...`)
+  const res = await fetch(url)
+  if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`)
+  const buf = new Uint8Array(await res.arrayBuffer())
+
+  // 3. Store in IndexedDB asynchronously (don't block proving)
+  artifactCache
+    .setItem(cacheKey, buf)
+    .then(() => {
+      console.log(
+        `✅ [Cached] ${cacheKey} saved to IndexedDB (${(
+          buf.byteLength /
+          1024 /
+          1024
+        ).toFixed(1)} MB)`
+      )
+    })
+    .catch((e: any) =>
+      console.warn('⚠️ Cache write failed (storage full?):', e.message)
+    )
+
+  return buf
+}
 
 type Witness = AnonAadhaarArgs
 
-// Search for the chunks in localforage and recompose the zkey from it.
-export const loadZkeyChunks = async (
-  zkeyUrl: string,
-  storageService = defaultStorageService
-): Promise<Uint8Array> => {
-  try {
-    await searchZkeyChunks(zkeyUrl, storageService)
-  } catch (e) {
-    handleError(e, 'Error while searching for the zkey chunks')
-  }
-
-  const buffers: Uint8Array[] = []
-  try {
-    // Fetch zkey chunks from localForage
-    for (let i = 0; i < 10; i++) {
-      const fileName = `circuit_final_${i}.zkey`
-      const item: Uint8Array | null = await storageService.getItem(fileName)
-      if (!item) throw Error(`${fileName} missing in LocalForage!`)
-      buffers.push(item)
-    }
-  } catch (e) {
-    handleError(e, 'Error while retrieving zkey chunks from localforage')
-  }
-
-  // Rebuild the zkey from chunks
-  const totalLength = buffers.reduce((acc, val) => acc + val.length, 0)
-  const zkey = new Uint8Array(totalLength)
-
-  let offset = 0
-  for (const array of buffers) {
-    zkey.set(array, offset)
-    offset += array.length
-  }
-
-  return zkey
-}
-
-async function fetchKey(keyURL: string, maxRetries = 3): Promise<ZKArtifact> {
-  let attempts = 0
-  while (attempts < maxRetries) {
-    try {
-      const response = await fetch(keyURL)
-      if (!response.ok) {
-        throw new Error(
-          `Error while fetching ${retrieveFileExtension(
-            keyURL
-          )} artifacts from prover: ${response.statusText}`
-        )
-      }
-
-      const data = await response.arrayBuffer()
-      return data as Buffer
-    } catch (error) {
-      attempts++
-      if (attempts >= maxRetries) {
-        throw error
-      }
-      await new Promise(resolve => setTimeout(resolve, 1000 * attempts))
-    }
-  }
-  return keyURL
-}
-
-interface KeyPathInterface {
-  keyURL: string
-  artifactsOrigin: ArtifactsOrigin
-  getKey: () => Promise<ZKArtifact>
-}
-
-export class KeyPath implements KeyPathInterface {
-  keyURL: string
-  artifactsOrigin: ArtifactsOrigin
-
-  constructor(keyURL: string, ArtifactsOrigin: ArtifactsOrigin) {
-    this.keyURL = keyURL
-    this.artifactsOrigin = ArtifactsOrigin
-  }
-  async getKey(): Promise<ZKArtifact> {
-    switch (this.artifactsOrigin) {
-      case ArtifactsOrigin.local:
-        return this.keyURL
-      case ArtifactsOrigin.server:
-        return await fetchKey(this.keyURL)
-      case ArtifactsOrigin.chunked:
-        return await loadZkeyChunks(this.keyURL)
-    }
-  }
-}
+// Safe environment detection — works in both browser and Node.js
+const isNodeEnv =
+  typeof process !== 'undefined' &&
+  process.versions != null &&
+  process.versions.node != null
 
 export interface ProverInferace {
-  wasm: KeyPath
-  zkey: KeyPath
-  proving: (
+  proving(
     witness: Witness,
     updateState?: (state: ProverState) => void
-  ) => Promise<AnonAadhaarProof>
+  ): Promise<AnonAadhaarProof>
 }
 
 export class AnonAadhaarProver implements ProverInferace {
-  wasm: KeyPath
-  zkey: KeyPath
+  wasm: any
+  zkey: any
   proverType: ArtifactsOrigin
 
   constructor(wasmURL: string, zkey: string, proverType: ArtifactsOrigin) {
-    this.wasm = new KeyPath(
-      wasmURL,
-      proverType === ArtifactsOrigin.chunked
-        ? ArtifactsOrigin.server
-        : proverType
-    )
-    this.zkey = new KeyPath(zkey, proverType)
     this.proverType = proverType
+    this.wasm = wasmURL
+    this.zkey = zkey
   }
 
   async proving(
     witness: Witness,
     updateState?: (state: ProverState) => void
   ): Promise<AnonAadhaarProof> {
-    let wasmBuffer: ZKArtifact
-    let zkeyBuffer: ZKArtifact
-    switch (this.proverType) {
-      case ArtifactsOrigin.local:
-        if (updateState) updateState(ProverState.FetchingWasm)
-        wasmBuffer = await this.wasm.getKey()
-        if (updateState) updateState(ProverState.FetchingZkey)
-        zkeyBuffer = await this.zkey.getKey()
-        break
-      case ArtifactsOrigin.server:
-        if (updateState) updateState(ProverState.FetchingWasm)
-        wasmBuffer = new Uint8Array((await this.wasm.getKey()) as ArrayBuffer)
-        if (updateState) updateState(ProverState.FetchingZkey)
-        zkeyBuffer = new Uint8Array((await this.zkey.getKey()) as ArrayBuffer)
-        break
-      case ArtifactsOrigin.chunked:
-        if (updateState) updateState(ProverState.FetchingWasm)
-        wasmBuffer = new Uint8Array((await this.wasm.getKey()) as ArrayBuffer)
-        if (updateState) updateState(ProverState.FetchingZkey)
-        zkeyBuffer = await this.zkey.getKey()
-        break
-    }
+    let finalProof: Groth16Proof | null = null
+    let finalPublicSignals: PublicSignals | null = null
+
+    // --- Prepare circuit inputs (shared by both paths) ---
     const input = {
       qrDataPadded: witness.qrDataPadded.value!,
       qrDataPaddedLength: witness.qrDataPaddedLength.value!,
@@ -165,34 +105,170 @@ export class AnonAadhaarProver implements ProverInferace {
       revealState: witness.revealState.value!,
     }
 
-    if (updateState) updateState(ProverState.Proving)
-    let result: {
-      proof: Groth16Proof
-      publicSignals: PublicSignals
-    }
-    try {
-      result = await groth16.fullProve(input, wasmBuffer, zkeyBuffer)
-    } catch (e) {
-      console.error(e)
-      if (updateState) updateState(ProverState.Error)
-      throw new Error('[AnonAAdhaarProver]: Error while generating the proof')
+    // ─── PATH A: Node.js + Rapidsnark C++ ──────────────────────────────────────
+    // Only runs when:  proverType === local  AND  we are actually in Node.js
+    // Node built-ins (fs, path, child_process) are dynamically imported here so
+    // webpack/Turbopack never bundles them into the browser chunk.
+    if (this.proverType === ArtifactsOrigin.local && isNodeEnv) {
+      console.log('🚀 [Rapidsnark] Starting C++ Proving Engine (Node.js)...')
+
+      const fs = await import('fs')
+      const path = await import('path')
+      const { execSync } = await import('child_process')
+
+      let wasmBuffer: Buffer
+      let zkeyPath: string
+
+      // --- Load artifacts from disk ---
+      try {
+        if (updateState) updateState(ProverState.FetchingWasm)
+
+        const wasmPath = path.resolve(process.cwd(), 'aadhaar-verifier.wasm')
+        zkeyPath = path.resolve(process.cwd(), 'circuit_final.zkey')
+
+        console.log(`🔍 Looking for WASM at: ${wasmPath}`)
+
+        if (!fs.existsSync(wasmPath)) {
+          throw new Error(`WASM file not found at ${wasmPath}`)
+        }
+
+        wasmBuffer = fs.readFileSync(wasmPath)
+        console.log(`📦 WASM Loaded. Size: ${wasmBuffer.length} bytes`)
+
+        if (wasmBuffer.length === 0) {
+          throw new Error(
+            'WASM file is empty (0 bytes). Please check the file on disk.'
+          )
+        }
+
+        if (updateState) updateState(ProverState.FetchingZkey)
+      } catch (e: any) {
+        console.error('❌ Artifact Load Failure:', e.message)
+        throw new Error(`[Prover Setup]: ${e.message}`)
+      }
+
+      // --- Generate witness + run Rapidsnark ---
+      const witnessPath = path.join(process.cwd(), 'witness.wtns')
+      const proofPath = path.join(process.cwd(), 'proof.json')
+      const publicPath = path.join(process.cwd(), 'public.json')
+      const proverBin = '/mnt/c/Users/hp/rapidsnark/package/bin/prover'
+
+      try {
+        if (updateState) updateState(ProverState.Proving)
+
+        console.log('⏳ Generating Witness (WASM)...')
+        await (snarkjs.groth16 as any).wtns.calculate(
+          input,
+          wasmBuffer!,
+          witnessPath
+        )
+
+        console.log('🛠️  Invoking Rapidsnark C++ binary...')
+        execSync(
+          `"${proverBin}" "${zkeyPath!}" "${witnessPath}" "${proofPath}" "${publicPath}"`,
+          { stdio: 'pipe' }
+        )
+
+        if (fs.existsSync(proofPath) && fs.existsSync(publicPath)) {
+          finalProof = JSON.parse(fs.readFileSync(proofPath, 'utf8'))
+          finalPublicSignals = JSON.parse(fs.readFileSync(publicPath, 'utf8'))
+          console.log('✅ Rapidsnark proof generated successfully!')
+        }
+
+        // Cleanup temp files
+        ;[witnessPath, proofPath, publicPath].forEach(p => {
+          try {
+            if (fs.existsSync(p)) fs.unlinkSync(p)
+          } catch {}
+        })
+      } catch (e: any) {
+        const errorMsg = e.stderr ? e.stderr.toString() : e.message
+        console.error('❌ RAPIDSNARK EXECUTION FAILED:', errorMsg)
+        try {
+          if (fs.existsSync(witnessPath)) fs.unlinkSync(witnessPath)
+        } catch {}
+        throw new Error(`[Rapidsnark]: ${errorMsg}`)
+      }
+
+      // ─── PATH B: Browser / server ──────────────────────────────────────────────
+      // Uses snarkjs WASM fullProve with IndexedDB artifact caching.
+      // First login: downloads WASM + ZKey from S3, saves to IndexedDB.
+      // Repeat logins: loads directly from IndexedDB — skips 612 MB download.
+    } else {
+      console.log('🌐 [Browser] snarkjs WASM fullProve with IndexedDB cache...')
+
+      try {
+        // ── Step 1: Load WASM (cached after first fetch) ──
+        if (updateState) updateState(ProverState.FetchingWasm)
+        const wasmUrl = typeof this.wasm === 'string' ? this.wasm : null
+        let wasmData: Uint8Array
+
+        if (wasmUrl) {
+          wasmData = await fetchWithCache(wasmUrl, 'wasm-v2')
+        } else {
+          wasmData =
+            this.wasm instanceof Uint8Array
+              ? this.wasm
+              : new Uint8Array(this.wasm)
+        }
+        console.log(
+          `📦 WASM ready: ${(wasmData.byteLength / 1024 / 1024).toFixed(1)} MB`
+        )
+
+        // ── Step 2: Load ZKey (cached after first fetch — saves 612 MB re-download) ──
+        if (updateState) updateState(ProverState.FetchingZkey)
+        const zkeyUrl = typeof this.zkey === 'string' ? this.zkey : null
+        let zkeyData: Uint8Array
+
+        if (zkeyUrl) {
+          zkeyData = await fetchWithCache(zkeyUrl, 'zkey-v2')
+        } else {
+          zkeyData =
+            this.zkey instanceof Uint8Array
+              ? this.zkey
+              : new Uint8Array(this.zkey)
+        }
+        console.log(
+          `📦 ZKey ready: ${(zkeyData.byteLength / 1024 / 1024).toFixed(1)} MB`
+        )
+
+        // ── Step 3: Generate ZK Proof ──
+        if (updateState) updateState(ProverState.Proving)
+        console.log('⚙️  Running groth16.fullProve (WASM computation)...')
+
+        const result = await snarkjs.groth16.fullProve(
+          input,
+          wasmData,
+          zkeyData
+        )
+        finalProof = result.proof
+        finalPublicSignals = result.publicSignals
+
+        console.log('✅ snarkjs WASM proof generated!')
+      } catch (e: any) {
+        console.error('❌ Browser proving failed:', e.message)
+        throw new Error(`[Prover Browser]: ${e.message}`)
+      }
     }
 
-    const proof = result.proof
-    const publicSignals = result.publicSignals
+    // --- Final Guard ---
+    if (!finalProof || !finalPublicSignals) {
+      throw new Error('Proving failed: No result produced.')
+    }
 
     if (updateState) updateState(ProverState.Completed)
+
     return {
-      groth16Proof: proof,
-      pubkeyHash: publicSignals[0],
-      timestamp: publicSignals[2],
+      groth16Proof: finalProof,
+      pubkeyHash: finalPublicSignals[0],
+      timestamp: finalPublicSignals[2],
       nullifierSeed: witness.nullifierSeed.value!,
-      nullifier: publicSignals[1],
+      nullifier: finalPublicSignals[1],
       signalHash: witness.signalHash.value!,
-      ageAbove18: publicSignals[3],
-      gender: publicSignals[4],
-      pincode: publicSignals[5],
-      state: publicSignals[6],
+      ageAbove18: finalPublicSignals[3],
+      gender: finalPublicSignals[4],
+      pincode: finalPublicSignals[5],
+      state: finalPublicSignals[6],
     }
   }
 }

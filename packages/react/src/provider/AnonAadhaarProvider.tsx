@@ -190,6 +190,9 @@ export async function readFromLocalStorage(): Promise<AnonAadhaarState> {
 }
 
 function writeToLocalStorage(state: AnonAadhaarState) {
+  // Never persist the transient 'logging-in' state — it cannot be resumed
+  // on page reload and causes a parse error on next load.
+  if (state.status === 'logging-in') return
   console.log(`[ANON-AADHAAR] writing to local storage, status ${state.status}`)
   window.localStorage['anonAadhaar'] = serialize(state)
 }
@@ -220,8 +223,15 @@ export async function parseAndValidate(
   const stored = JSON.parse(json)
 
   // Validate status
-  if (!['logged-out', 'logged-in'].includes(stored.status)) {
+  if (!['logged-out', 'logged-in', 'logging-in'].includes(stored.status)) {
     throw new Error(`Invalid status ${stored.status}`)
+  }
+
+  // 'logging-in' means a proof was in progress when the page was closed/refreshed.
+  // We can't resume an interrupted proof, so reset to logged-out cleanly.
+  if (stored.status === 'logging-in') {
+    console.log('[ANON-AADHAAR] Stale logging-in state cleared on reload → logged-out')
+    return { status: 'logged-out' }
   }
 
   if (stored.status === 'logged-out') {
